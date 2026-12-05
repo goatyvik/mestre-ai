@@ -1,0 +1,12 @@
+{
+  "name": "Mestre IA",
+  "version": "1.0.0",
+  "manifest_version": 1,
+  "action": {
+    "title": "Mestre IA",
+    "icon": "/icon.svg",
+    "popover": "/index.html",
+    "width": 440,
+    "height": 620
+  }
+}

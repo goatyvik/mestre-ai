@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mestre IA</title>
+<style>
+:root{--bg:#14101f;--panel:#1e1830;--line:#3b2f5c;--txt:#ece7f8;--mut:#9a8fba;--acc:#8b5cf6;--acc2:#6d28d9}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{display:flex;flex-direction:column;background:var(--bg);color:var(--txt);font:15px/1.5 Georgia,"Times New Roman",serif}
+header{display:flex;align-items:center;justify-content:space-between;padding:10px 14px;border-bottom:1px solid var(--line);background:var(--panel)}
+h1{font-size:17px;margin:0;font-weight:600;letter-spacing:.02em}
+button{font:inherit;cursor:pointer;border:1px solid var(--line);background:var(--acc2);color:#fff;border-radius:8px;padding:8px 14px}
+button.sec{background:transparent;color:var(--mut);padding:5px 10px;font-size:13px}
+button:disabled{opacity:.5;cursor:wait}
+button:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+#cfg{padding:12px 14px;border-bottom:1px solid var(--line);background:var(--panel);overflow:auto;max-height:70%}
+#cfg label{display:block;font-size:13px;color:var(--mut);margin:8px 0 3px}
+input,textarea{width:100%;background:var(--bg);color:var(--txt);border:1px solid var(--line);border-radius:8px;padding:8px;font:inherit}
+textarea{min-height:90px;resize:vertical}
+#cfg p{font-size:12.5px;color:var(--mut);margin:8px 0}
+#log{flex:1;overflow:auto;padding:14px;display:flex;flex-direction:column;gap:12px}
+.m{max-width:94%;white-space:pre-wrap;overflow-wrap:anywhere}
+.mestre{border-left:3px solid var(--acc);padding-left:11px}
+.jogador{align-self:flex-end;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:7px 11px;font-family:system-ui,sans-serif;font-size:14px}
+.sistema{color:var(--mut);font:italic 13px system-ui,sans-serif}
+.erro{color:#fca5a5;font:13px system-ui,sans-serif}
+footer{display:flex;gap:8px;padding:10px 14px;border-top:1px solid var(--line);background:var(--panel)}
+footer input{flex:1}
+</style>
+</head>
+<body>
+<header>
+  <h1>Mestre IA</h1>
+  <button class="sec" id="cfgBtn" hidden>Ajustes</button>
+</header>
+<section id="cfg" hidden>
+  <label for="url">Endereço da API</label>
+  <input id="url" autocomplete="off">
+  <label for="key">Chave da API (fica só neste navegador)</label>
+  <input id="key" type="password" autocomplete="off">
+  <label for="model">Modelo</label>
+  <input id="model" autocomplete="off">
+  <label for="premissa">Premissa da aventura</label>
+  <textarea id="premissa"></textarea>
+  <p>Só o mestre (GM) precisa da chave. Os jogadores escrevem as ações e o mestre processa.</p>
+  <button id="save">Salvar</button>
+</section>
+<main id="log" aria-live="polite"></main>
+<footer>
+  <input id="txt" placeholder="O que você faz?" autocomplete="off">
+  <button id="send">Enviar</button>
+</footer>
+
+<script type="module">
+import OBR, { buildShape, buildText } from "https://cdn.jsdelivr.net/npm/@owlbear-rodeo/sdk@3/+esm";
+
+const $ = s => document.querySelector(s);
+const K = "mestre-ia:cfg";
+const def = {
+  url: "https://ollama.com/api/chat",
+  key: "",
+  model: "gpt-oss:120b",
+  premissa: "Horror investigativo sobrenatural. Os jogadores são investigadores de uma organização secreta que lida com o Outro Lado. Tom sombrio, tensão crescente, mistério."
+};
+let cfg = Object.assign({}, def, JSON.parse(localStorage.getItem(K) || "{}"));
+let hist = [], busy = false, role = "PLAYER", nome = "Jogador";
+
+function add(tipo, texto) {
+  const d = document.createElement("div");
+  d.className = "m " + tipo;
+  d.textContent = texto;
+  $("#log").append(d);
+  $("#log").scrollTop = 1e9;
+}
+
+const sys = () => `Você é o Mestre de um RPG de mesa, jogado em português do Brasil no Owlbear Rodeo.
+Premissa: ${cfg.premissa}
+Regras: narre em 2 a 4 parágrafos curtos, descreva a cena, dê um gancho e pergunte o que os jogadores fazem. Nunca decida pelas ações dos jogadores. Use rolar_dado quando houver risco e narre o resultado. Use as ferramentas para manter o tabuleiro coerente com a história: antes de mover ou remover, chame listar_tokens. Posições são em células da grade (x para a direita, y para baixo). Não mostre IDs nem nomes de ferramentas na narração.`;
+
+const schemas = [
+  ["listar_tokens", "Lista os tokens do mapa com id, nome e posição em células.", {}],
+  ["mover_token", "Move um token para uma célula da grade.", { id: "string", celula_x: "number", celula_y: "number" }],
+  ["criar_token", "Cria um token circular com nome (inimigo, NPC, objeto).", { nome: "string", celula_x: "number", celula_y: "number", cor: "string" }],
+  ["remover_token", "Remove um token do mapa.", { id: "string" }],
+  ["rolar_dado", "Rola dados, por exemplo 1d20+5 ou 2d6.", { formula: "string" }]
+].map(([name, description, props]) => ({
+  type: "function",
+  function: {
+    name, description,
+    parameters: {
+      type: "object",
+      properties: Object.fromEntries(Object.entries(props).map(([k, t]) => [k, { type: t }])),
+      required: Object.keys(props).filter(k => k !== "cor")
+    }
+  }
+}));
+
+const dpi = () => OBR.scene.grid.getDpi();
+const tools = {
+  async listar_tokens() {
+    const d = await dpi();
+    const it = await OBR.scene.items.getItems(i => ["CHARACTER", "MOUNT", "PROP"].includes(i.layer));
+    return it.map(i => ({ id: i.id, nome: i.name || "", celula_x: Math.round(i.position.x / d), celula_y: Math.round(i.position.y / d) }));
+  },
+  async mover_token({ id, celula_x, celula_y }) {
+    const d = await dpi();
+    await OBR.scene.items.updateItems([id], a => { a[0].position = { x: celula_x * d, y: celula_y * d }; });
+    return "ok";
+  },
+  async criar_token({ nome, celula_x, celula_y, cor = "#8b5cf6" }) {
+    const d = await dpi();
+    const p = { x: celula_x * d + d * 0.05, y: celula_y * d + d * 0.05 };
+    const s = buildShape().shapeType("CIRCLE").width(d * 0.9).height(d * 0.9)
+      .fillColor(cor).strokeColor("#ffffff").strokeWidth(3).position(p).layer("CHARACTER").name(nome).build();
+    const t = buildText().plainText(nome).width(d).height(d * 0.35)
+      .position({ x: celula_x * d, y: celula_y * d + d }).attachedTo(s.id).layer("TEXT").build();
+    await OBR.scene.items.addItems([s, t]);
+    return { id: s.id };
+  },
+  async remover_token({ id }) {
+    await OBR.scene.items.deleteItems([id]);
+    return "ok";
+  },
+  async rolar_dado({ formula }) {
+    const m = /^\s*(\d*)d(\d+)\s*([+-]\s*\d+)?\s*$/i.exec(formula || "");
+    if (!m) return "fórmula inválida";
+    const n = Math.min(+m[1] || 1, 50), f = +m[2], b = m[3] ? +m[3].replace(/\s/g, "") : 0;
+    const r = Array.from({ length: n }, () => 1 + Math.floor(Math.random() * f));
+    const total = r.reduce((a, c) => a + c, 0) + b;
+    const msg = `Dado ${formula.trim()}: [${r.join(", ")}]${b ? (b > 0 ? "+" : "") + b : ""} = ${total}`;
+    add("sistema", msg);
+    OBR.broadcast.sendMessage("mestre-ia/dado", { texto: msg });
+    return { total, dados: r };
+  }
+};
+
+async function chat(msgs) {
+  const r = await fetch(cfg.url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...(cfg.key ? { Authorization: "Bearer " + cfg.key } : {}) },
+    body: JSON.stringify({ model: cfg.model, messages: msgs, tools: schemas, stream: false })
+  });
+  if (!r.ok) throw new Error(r.status + " " + (await r.text()).slice(0, 200));
+  return (await r.json()).message;
+}
+
+function narrar(texto) {
+  add("mestre", texto);
+  OBR.broadcast.sendMessage("mestre-ia/narracao", { texto });
+}
+
+async function jogar(txt) {
+  if (busy) return;
+  busy = true; $("#send").disabled = true;
+  hist.push({ role: "user", content: txt });
+  try {
+    for (let i = 0; i < 6; i++) {
+      const m = await chat([{ role: "system", content: sys() }, ...hist.slice(-40)]);
+      hist.push(m);
+      if (m.tool_calls && m.tool_calls.length) {
+        for (const c of m.tool_calls) {
+          let a = c.function.arguments;
+          if (typeof a === "string") { try { a = JSON.parse(a); } catch { a = {}; } }
+          let out;
+          try { out = await tools[c.function.name](a); } catch (e) { out = "erro: " + e.message; }
+          hist.push({ role: "tool", tool_name: c.function.name, content: JSON.stringify(out) });
+        }
+        continue;
+      }
+      if (m.content) narrar(m.content);
+      break;
+    }
+  } catch (e) {
+    add("erro", "Falha ao falar com a IA: " + e.message);
+  }
+  busy = false; $("#send").disabled = false;
+}
+
+async function enviar() {
+  const t = $("#txt").value.trim();
+  if (!t) return;
+  $("#txt").value = "";
+  add("jogador", nome + ": " + t);
+  OBR.broadcast.sendMessage("mestre-ia/acao", { texto: nome + ": " + t });
+  if (role === "GM") {
+    if (!cfg.key && cfg.url.includes("ollama.com")) { add("erro", "Abra Ajustes e coloque a chave da API."); return; }
+    jogar(nome + ": " + t);
+  }
+}
+
+OBR.onReady(async () => {
+  role = await OBR.player.getRole();
+  nome = (await OBR.player.getName()) || "Jogador";
+  if (role === "GM") {
+    $("#cfgBtn").hidden = false;
+    $("#url").value = cfg.url; $("#key").value = cfg.key; $("#model").value = cfg.model; $("#premissa").value = cfg.premissa;
+    if (!cfg.key) $("#cfg").hidden = false;
+    add("sistema", "Você é o GM. As ações dos jogadores chegam aqui e a IA responde enquanto este painel estiver aberto.");
+  } else {
+    add("sistema", "Escreva sua ação. O mestre responde quando o painel dele estiver aberto.");
+  }
+  OBR.broadcast.onMessage("mestre-ia/narracao", e => add("mestre", e.data.texto));
+  OBR.broadcast.onMessage("mestre-ia/dado", e => add("sistema", e.data.texto));
+  OBR.broadcast.onMessage("mestre-ia/acao", e => {
+    add("jogador", e.data.texto);
+    if (role === "GM") jogar(e.data.texto);
+  });
+});
+
+$("#cfgBtn").onclick = () => { $("#cfg").hidden = !$("#cfg").hidden; };
+$("#save").onclick = () => {
+  cfg = { url: $("#url").value.trim(), key: $("#key").value.trim(), model: $("#model").value.trim(), premissa: $("#premissa").value.trim() };
+  localStorage.setItem(K, JSON.stringify(cfg));
+  $("#cfg").hidden = true;
+  add("sistema", "Ajustes salvos.");
+};
+$("#send").onclick = enviar;
+$("#txt").addEventListener("keydown", e => { if (e.key === "Enter") enviar(); });
+</script>
+</body>
+</html>
